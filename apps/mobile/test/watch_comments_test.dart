@@ -67,16 +67,28 @@ void main() {
           body = {'error': "Viewers can't leave notes."};
         } else {
           posted.add(sent);
+          final mentioned = (sent['mentions'] as List?) ?? const [];
           notes.add({
             'id': 2,
             'body': sent['body'],
             'videoTimeMs': sent['videoTimeMs'],
             'author': 'Ryan',
             'canDelete': true,
+            'mentions': [
+              if (mentioned.contains(7)) {'id': 7, 'name': 'Rachel Hughes'},
+            ],
           });
           status = 201;
           body = {'ok': true};
         }
+      } else if (path == '/api/recordings/sessions/abc123/mentionable') {
+        body = {
+          'members': [
+            {'id': 7, 'name': 'Rachel Hughes'},
+            {'id': 8, 'name': 'Ray Hu'},
+            {'id': 9, 'name': 'Sam Taylor'},
+          ],
+        };
       } else if (path == '/api/recordings/sessions/abc123/notes/2' &&
           req.method == 'DELETE') {
         notes.removeWhere((n) => n['id'] == 2);
@@ -231,5 +243,49 @@ void main() {
       tester.getTopLeft(find.text('Earlier comment')).dy,
       lessThan(tester.getTopLeft(find.text('Later comment')).dy),
     );
+  });
+
+  testWidgets('typing @ offers group members, and a pick is sent as a mention',
+      (tester) async {
+    await openAddComment(tester);
+
+    await tester.enterText(find.byType(TextField), 'Nice @ra');
+    await tester.pump();
+    // Names that match "ra", best first; Sam doesn't match.
+    expect(find.byKey(const ValueKey('mention-7')), findsOneWidget);
+    expect(find.byKey(const ValueKey('mention-8')), findsOneWidget);
+    expect(find.byKey(const ValueKey('mention-9')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('mention-7')));
+    await tester.pump();
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller!.text, 'Nice @Rachel Hughes ');
+    // The finished mention closes the list.
+    expect(find.byKey(const ValueKey('mention-7')), findsNothing);
+
+    await tester.enterText(find.byType(TextField), 'Nice @Rachel Hughes look here');
+    await tapAndWait(tester, post());
+    expect(posted, [
+      {
+        'startedAt': startedAt,
+        'body': 'Nice @Rachel Hughes look here',
+        'videoTimeMs': 0,
+        'mentions': [7],
+      },
+    ]);
+  });
+
+  testWidgets('a mention deleted from the text is not sent', (tester) async {
+    await openAddComment(tester);
+
+    await tester.enterText(find.byType(TextField), '@sa');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('mention-9')));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), 'Never mind');
+    await tapAndWait(tester, post());
+    expect(posted, [
+      {'startedAt': startedAt, 'body': 'Never mind', 'videoTimeMs': 0},
+    ]);
   });
 }

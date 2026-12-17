@@ -11,6 +11,8 @@ import '../playback/angle_sync.dart';
 import '../api/api_client.dart';
 import '../api/recordings_api.dart';
 import '../auth/auth_service.dart';
+import '../comments/mention_widgets.dart';
+import '../comments/mentions.dart';
 import '../recordings/angle_layout.dart';
 import '../recordings/names.dart';
 import '../team_accent.dart';
@@ -307,6 +309,9 @@ class _WatchScreenState extends State<WatchScreen> {
   Duration _duration = Duration.zero;
   List<SessionNote> _notes = [];
 
+  /// Who the comment box's "@" list offers (the session's group members).
+  List<MentionMember> _mentionable = const [];
+
   SessionRecording? get _recording {
     final list = _videos?.recordings;
     if (list == null || list.isEmpty) return null;
@@ -329,6 +334,15 @@ class _WatchScreenState extends State<WatchScreen> {
     // filling in still only every 10 s (see _refreshList).
     _refresher = AutoRefresher(const Duration(seconds: 3), _refreshList);
     _load();
+    _loadMentionable();
+  }
+
+  /// Comments work without the "@" list, so a failure here stays quiet.
+  Future<void> _loadMentionable() async {
+    try {
+      final members = await _recordings.getMentionable(widget.session.id);
+      if (mounted) setState(() => _mentionable = members);
+    } catch (_) {}
   }
 
   // ---- TV mode -----------------------------------------------------------
@@ -1356,7 +1370,12 @@ class _WatchScreenState extends State<WatchScreen> {
                           text: '${live.authorName}: ',
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
-                        TextSpan(text: live.body),
+                        ...mentionSpans(
+                          live.body,
+                          live.mentions,
+                          accent: TeamAccent.of(context).accent,
+                          userId: widget.auth.user?.id,
+                        ),
                       ]),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -1925,7 +1944,8 @@ class _WatchScreenState extends State<WatchScreen> {
       ),
       builder: (context) => _AddCommentSheet(
         at: at,
-        onAdd: (body) => _addNote(recording, body, at),
+        members: _mentionable,
+        onAdd: (body, mentions) => _addNote(recording, body, at, mentions),
       ),
     );
   }
@@ -1952,6 +1972,7 @@ class _WatchScreenState extends State<WatchScreen> {
       builder: (sheetContext) => _CommentsSheet(
         notes: notes,
         at: _clockAt,
+        userId: widget.auth.user?.id,
         accent: team.accent,
         fill: team.fill,
         onSelect: (note) {
@@ -1977,12 +1998,14 @@ class _WatchScreenState extends State<WatchScreen> {
     SessionRecording recording,
     String body,
     Duration at,
+    List<int> mentions,
   ) async {
     await _recordings.createSessionNote(
       widget.session.id,
       recording.startedAtMs,
       body,
       at.inMilliseconds,
+      mentions: mentions,
     );
     final notes = await _recordings.getSessionNotes(
       widget.session.id,
@@ -2010,6 +2033,7 @@ class _CommentsSheet extends StatelessWidget {
   const _CommentsSheet({
     required this.notes,
     required this.at,
+    required this.userId,
     required this.accent,
     required this.fill,
     required this.onSelect,
@@ -2020,6 +2044,9 @@ class _CommentsSheet extends StatelessWidget {
 
   /// Where the video is: a new comment is stamped there.
   final Duration at;
+
+  /// The viewer, whose own mentions show stronger.
+  final int? userId;
 
   /// The team color as text on dark, and as a button's fill.
   final Color accent;
@@ -2151,8 +2178,15 @@ class _CommentsSheet extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  Text(
-                    note.body,
+                  Text.rich(
+                    TextSpan(
+                      children: mentionSpans(
+                        note.body,
+                        note.mentions,
+                        accent: accent,
+                        userId: userId,
+                      ),
+                    ),
                     style: const TextStyle(color: Colors.white70, height: 1.3),
                   ),
                 ],
@@ -2330,12 +2364,21 @@ class _AngleTile extends StatelessWidget {
 /// Adds one comment at [at]. There's no list: comments show as dots on the
 /// timeline and pop up as playback reaches them.
 class _AddCommentSheet extends StatefulWidget {
-  const _AddCommentSheet({required this.at, required this.onAdd});
+  const _AddCommentSheet({
+    required this.at,
+    required this.members,
+    required this.onAdd,
+  });
 
   final Duration at;
 
-  /// Saves the comment and returns the recording's refreshed comments.
-  final Future<List<SessionNote>> Function(String body) onAdd;
+  /// Who typing "@" offers to mention.
+  final List<MentionMember> members;
+
+  /// Saves the comment with the ids of the people it mentions, and returns
+  /// the recording's refreshed comments.
+  final Future<List<SessionNote>> Function(String body, List<int> mentions)
+      onAdd;
 
   @override
   State<_AddCommentSheet> createState() => _AddCommentSheetState();
@@ -2346,10 +2389,57 @@ class _AddCommentSheetState extends State<_AddCommentSheet> {
   bool _busy = false;
   String? _error;
 
+  /// The people picked from the "@" list so far.
+  final List<MentionMember> _picked = [];
+
+  /// The "@" just completed by a pick: its list stays shut until the text
+  /// changes again.
+  int? _done;
+  String _lastText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    // Typing and moving the caret both change what the "@" list shows.
+    _text.addListener(_changed);
+  }
+
   @override
   void dispose() {
+    _text.removeListener(_changed);
     _text.dispose();
     super.dispose();
+  }
+
+  void _changed() {
+    if (_text.text != _lastText) {
+      _lastText = _text.text;
+      _done = null;
+    }
+    setState(() {});
+  }
+
+  int get _caret {
+    final offset = _text.selection.baseOffset;
+    return offset < 0 ? _text.text.length : offset;
+  }
+
+  MentionQuery? get _query {
+    if (widget.members.isEmpty) return null;
+    final query = findMentionQuery(_text.text, _caret);
+    return query == null || query.start == _done ? null : query;
+  }
+
+  void _pick(MentionQuery query, MentionMember member) {
+    final (text, caret) = insertMention(_text.text, query.start, _caret, member.name);
+    if (text.length > 500) return;
+    _picked.add(member);
+    _lastText = text;
+    _done = query.start;
+    _text.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: caret),
+    );
   }
 
   Future<void> _post() async {
@@ -2360,7 +2450,8 @@ class _AddCommentSheetState extends State<_AddCommentSheet> {
       _error = null;
     });
     try {
-      await widget.onAdd(body);
+      final mentions = [for (final m in activeMentions(body, _picked)) m.id];
+      await widget.onAdd(body, mentions);
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       // The text stays so it can be sent again.
@@ -2381,6 +2472,9 @@ class _AddCommentSheetState extends State<_AddCommentSheet> {
     // whichever reads on it.
     final sheet = TeamAccent.of(context).fillLight;
     final ink = inkOn(sheet);
+    final query = _query;
+    final matches =
+        query == null ? const <MentionMember>[] : filterMembers(widget.members, query.query);
     return SafeArea(
       child: Padding(
         // Keeps the comment box above the keyboard.
@@ -2396,6 +2490,16 @@ class _AddCommentSheetState extends State<_AddCommentSheet> {
                   color: ink, fontSize: 18, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 12),
+            // Above the box, like Discord, so the keyboard never covers it.
+            if (query != null && matches.isNotEmpty) ...[
+              MentionSuggestions(
+                members: matches,
+                query: query.query,
+                ink: ink,
+                onPick: (member) => _pick(query, member),
+              ),
+              const SizedBox(height: 8),
+            ],
             Row(
               children: [
                 Expanded(
@@ -2405,8 +2509,10 @@ class _AddCommentSheetState extends State<_AddCommentSheet> {
                     maxLength: 500,
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _post(),
-                    decoration: const InputDecoration(
-                      hintText: 'What should they look at?',
+                    decoration: InputDecoration(
+                      hintText: widget.members.isEmpty
+                          ? 'What should they look at?'
+                          : 'What should they look at? @ to mention',
                       counterText: '',
                     ),
                   ),

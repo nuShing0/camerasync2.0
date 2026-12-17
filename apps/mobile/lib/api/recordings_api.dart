@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import '../comments/mentions.dart';
 import 'api_client.dart';
 
 /// A recording session, as shaped by the server's `publicSession`
@@ -311,12 +312,16 @@ class SessionNote {
     required this.videoTimeMs,
     required this.authorName,
     this.canDelete = false,
+    this.mentions = const [],
   });
 
   final int id;
   final String body;
   final int videoTimeMs;
   final String authorName;
+
+  /// The people the note @mentions, by the name written after "@".
+  final List<MentionMember> mentions;
 
   /// The server's verdict for the current user: their own note, or one by a
   /// lower group role.
@@ -328,6 +333,10 @@ class SessionNote {
         videoTimeMs: (json['videoTimeMs'] as num?)?.toInt() ?? 0,
         authorName: (json['author'] ?? 'Unnamed member').toString(),
         canDelete: json['canDelete'] == true,
+        mentions: [
+          for (final m in (json['mentions'] as List?) ?? const [])
+            MentionMember.fromJson(Map<String, dynamic>.from(m as Map)),
+        ],
       );
 }
 
@@ -429,18 +438,32 @@ class RecordingsApi {
   }
 
   /// Leaves a note [videoTimeMs] into the recording that started at
-  /// [startedAtMs]. Viewers get a 403 with the server's message.
+  /// [startedAtMs], @mentioning the users in [mentions] (they get a
+  /// notification). Viewers get a 403 with the server's message.
   Future<void> createSessionNote(
     String id,
     int startedAtMs,
     String body,
-    int videoTimeMs,
-  ) async {
+    int videoTimeMs, {
+    List<int> mentions = const [],
+  }) async {
     await _api.post('/api/recordings/sessions/$id/notes', {
       'startedAt': startedAtMs,
       'body': body,
       'videoTimeMs': videoTimeMs,
+      if (mentions.isNotEmpty) 'mentions': mentions,
     });
+  }
+
+  /// The people who can be @mentioned in the session's comments: its
+  /// group's members, without the current user.
+  Future<List<MentionMember>> getMentionable(String id) async {
+    final data = await _api.get('/api/recordings/sessions/$id/mentionable');
+    final members = ((data as Map)['members'] as List?) ?? const [];
+    return [
+      for (final m in members)
+        MentionMember.fromJson(Map<String, dynamic>.from(m as Map)),
+    ];
   }
 
   /// Deletes one recording of a session: every angle, and its comments.
