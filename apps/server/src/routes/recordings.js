@@ -648,7 +648,7 @@ recordingsRouter.post("/sessions/:id/notes", requireAuth, async (req, res, next)
     }
 
     if (uniqueTaggedUsers.length > 0) {
-      const groupId = getGroupIdFromSessionId(req.params.id);
+      const groupId = await getGroupIdFromSessionId(req.params.id);
       if (!groupId) {
         return res.status(400).json({ error: "Recordings with tagged users must belong to a session started by a group" });
       }
@@ -730,10 +730,104 @@ recordingsRouter.delete("/sessions/:id/notes/:noteId", requireAuth, async (req, 
   }
 });
 
-// Returns list of all comments that the user has been tagged in, sorted by recording and session
-// TODO: write endpoint once we start working on SCRUM-12
+// Returns list of all comments that the user has been tagged in across recordings and sessions,
+// sorted by newest tag first
 recordingsRouter.get("/sessions/taggednotes", requireAuth, async (req, res, next) => {
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 20) : 20;
 
+  const rawOffset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+  if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+    return res.status(400).json({ error: "Pagination offset must be a non-negative integer" });
+  }
+  const offset = rawOffset;
+
+  try {
+    // Query limits to 20 notes at a time
+    const { rows } = await pool.query(
+      `SELECT n.note_id,
+        n.body,
+        n.video_time_ms,
+        n.started_at_ms,
+        g.group_id,
+        g.group_name,
+        rs.created_by,
+        g.owner_id,
+        req_gm.role AS requester_role,
+        auth_gm.role AS role,
+        snt.user_id AS user_id,
+        rs.id AS session_id,
+        rs.name AS session_name,
+        sr.recording_number,
+        COALESCE(NULLIF(author.display_name, ''), 'Unnamed member') AS display_name,
+        COALESCE(
+          (
+            SELECT json_agg(
+                      json_build_object(
+                        'user_id', tu.user_id,
+                        'display_name', COALESCE(NULLIF(tu.display_name, ''), 'Unnamed member')
+                      )
+                      ORDER BY snt2.created_at, tu.user_id
+                    )
+            FROM session_note_tags snt2
+            JOIN users tu ON tu.user_id = snt2.user_id
+            WHERE snt2.note_id = n.note_id
+          ),
+          '[]'::json
+        ) AS tagged_users
+      FROM session_note_tags snt
+      JOIN session_notes n
+        ON n.note_id = snt.note_id
+      JOIN users author
+        ON author.user_id = n.user_id
+      JOIN recording_sessions rs
+        ON rs.id = n.session_id
+      JOIN groups g
+        ON g.group_id = rs.group_id
+      JOIN group_members req_gm
+        ON req_gm.group_id = g.group_id
+      AND req_gm.user_id = snt.user_id
+      LEFT JOIN group_members auth_gm
+        ON auth_gm.group_id = g.group_id
+      AND auth_gm.user_id = n.user_id
+      LEFT JOIN session_recordings sr
+        ON sr.session_id = n.session_id
+      AND sr.started_at_ms = n.started_at_ms
+      WHERE snt.user_id = $1
+        AND sr.deleted_at IS NULL
+      ORDER BY snt.created_at DESC, n.note_id DESC
+      LIMIT $2 OFFSET $3`,
+      [req.user.id, limit + 1, offset]
+    );
+    
+    let hasMore = false;
+    let newOffset = null;
+    const results = rows.slice(0, limit);
+    if (results.length < rows.length) {
+      hasMore = true;
+      newOffset = offset + results.length;
+    }
+    
+    res.json({ 
+      notes: results.map((result) => ({
+        ...publicNote(result, req.user.id, result.requestor_role),
+        sessionId: result.session_id,
+        sessionName: result.session_name,
+        groupId: result.group_id,
+        groupName: result.group_name,
+        startedAt: Number(result.started_at_ms),
+        recordingNumber: result.recording_number
+      })),
+      pagination: {
+        limit: limit,
+        offset: offset,
+        hasMore: hasMore,
+        newOffset: newOffset
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // schedules a session for one of the user's groups
