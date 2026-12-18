@@ -21,6 +21,8 @@ import { GroupsScreen } from "./screens/PlaceholderScreens.jsx";
 import { NotificationsScreen } from "./screens/NotificationsScreen.jsx";
 import { SettingsScreen } from "./screens/SettingsScreen.jsx";
 
+import { TaggedCommentsScreen } from "./screens/TaggedCommentsScreen.jsx"; 
+
 export function App() {
   return (
     <AuthProvider>
@@ -74,6 +76,7 @@ function Root() {
         <Route path="/calendar" element={<CalendarScreen />} />
         <Route path="/notifications" element={<NotificationsScreen />} />
         <Route path="/settings" element={<SettingsScreen />} />
+        <Route path="/taggedcomments" element={<TaggedCommentsScreen />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />
